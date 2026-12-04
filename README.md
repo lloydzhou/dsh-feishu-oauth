@@ -61,7 +61,7 @@ dsh plugin --profile web add .
 | dsh 0.2.3-alpha.2+，未启用 remote-connection | 无人注册（宿主返回 401） | 本插件的飞书登录页 |
 | 更旧版本（无官方网关） | 本插件自动注册 | 本插件的飞书登录页（含 Token 恢复提示） |
 
-本插件在新宿主上**从不注册 `/`**，因此与 remote-connection 不存在路由冲突，加载顺序也无关紧要。首页入口通过 `webserver/request` 中间件实现：只处理匿名 `GET /` 的 401 响应——官方登录页（HTML）在 `.methods` 中**追加**飞书卡片，官方的 Token 表单、配对按钮、脚本、状态码和 CSP 均原样保留；没有任何登录页的裸 401 则替换为本插件登录页。已登录的 200 响应、`/?token=...`、`?login=qr` 扫码流程及其他路径一律透传。无法识别官方页面结构时原样透传，不会破坏官方页面。
+本插件在新宿主上**从不注册 `/`**，因此与 remote-connection 不存在路由冲突，加载顺序也无关紧要。首页入口通过 `webserver/request` 中间件实现：只处理匿名 `GET /` 的 401 响应——官方登录页（HTML）在 `.methods` 中**追加**飞书卡片，官方的 Token 表单、配对按钮、脚本、状态码和 CSP 均原样保留；没有任何登录页的裸 401 则替换为本插件登录页。已登录的 200 响应、`/?token=...`、`?login=qr` 扫码流程及其他路径一律透传。无法识别官方页面结构时原样透传，不会破坏官方页面。`/auth/feishu/start` 与 `/auth/feishu/callback` 同样由请求中间件在宿主准入前接管：宿主 webserver 的 Host fence 拒绝一切带 `Sec-Fetch-Site: cross-site` 的请求，而飞书授权服务器的回跳正是跨站导航（官方 `/?token=` 恢复入口采用同一机制绕开）；插件自身保留 Host 信任与 Origin 检查，精确路由仍注册为无该事件宿主的兜底。
 
 登录成功后签发 14 天会话 Cookie（HMAC 签名，HttpOnly/SameSite=Lax，HTTPS 下 Secure），并通过 `connection.authentication.register()` 注册 provider——与官方 Token / 配对 provider 同一准入链：成功页回到 `/` 时官方网关直接放行进入主应用，`/api` 与 WebSocket 同样认可该会话。`/auth/feishu/login` 始终可直接访问；`/auth/feishu/start`、`/auth/feishu/callback` 路径不变，飞书 redirect_uri 无需修改。
 

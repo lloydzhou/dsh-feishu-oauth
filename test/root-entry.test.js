@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRootEntry, injectEntry } from '../src/server/root-entry.js';
+import { createRootEntry, createOAuthBridge, injectEntry } from '../src/server/root-entry.js';
 import { oauthLocale } from '../src/server/oauth-locale.js';
 import { fixture } from './oauth.test.js';
 import { mountSettings } from '../src/server/settings.js';
@@ -85,13 +85,59 @@ test('injection is idempotent and leaves unknown layouts unchanged', () => {
   assert.match(noMethods, /<div class="methods"><section class="feishu-oauth-entry"/);
 });
 
-test('provider hosts register the root entry middleware and dispose it with the routes', async () => {
-  const listeners = new Map();
-  const f = fixture({}, {}, undefined, [], ctx => { ctx.on = (name, listener) => { listeners.set(name, listener); return () => listeners.delete(name); }; });
-  assert.equal(typeof listeners.get('webserver/request'), 'function');
+test('provider hosts register the root entry and oauth bridge middlewares and dispose them with the routes', async () => {
+  const listeners = [];
+  const f = fixture({}, {}, undefined, [], ctx => { ctx.on = (name, listener) => { listeners.push(listener); return () => { const at = listeners.indexOf(listener); if (at !== -1) listeners.splice(at, 1); }; }; });
+  assert.equal(listeners.filter(listener => listener.name === 'feishuRootEntry').length, 1);
+  assert.equal(listeners.filter(listener => listener.name === 'feishuOAuthBridge').length, 1);
   assert.equal(f.routes.has('/'), false, '"/" stays with the host gateway');
   await f.close();
-  assert.equal(listeners.size, 0);
+  assert.equal(listeners.length, 0);
+});
+
+test('the oauth bridge serves start and callback before admission; everything else passes through', async () => {
+  const calls = [];
+  const bridge = createOAuthBridge(new Map([
+    ['/auth/feishu/start', async (req, res) => { calls.push(['start', req.url]); res.writeHead(303, { location: 'https://accounts.feishu.cn/' }); res.end(); }],
+    ['/auth/feishu/callback', async (req, res) => { calls.push(['callback', req.url]); res.writeHead(200, { 'content-type': 'text/html' }); res.end('ok'); }],
+  ]));
+  const response = () => ({ status: undefined, headers: {}, body: '', writeHead(status, h = {}) { this.status = status; this.headers = h; }, end(body = '') { this.body = body; } });
+  let dispatched = false;
+  const next = async () => { dispatched = true; };
+  const start = response();
+  await bridge({ method: 'GET', url: '/auth/feishu/start', headers: { 'sec-fetch-site': 'cross-site' } }, start, next);
+  assert.equal(start.status, 303);
+  const callback = response();
+  await bridge({ method: 'GET', url: '/auth/feishu/callback?state=x&code=y', headers: {} }, callback, next);
+  assert.equal(callback.status, 200);
+  for (const [method, url] of [['GET', '/auth/feishu/login'], ['GET', '/'], ['GET', '/auth/feishu/startx'], ['POST', '/auth/feishu/callback']]) {
+    await bridge({ method, url, headers: {} }, response(), next);
+  }
+  assert.equal(dispatched, true, 'unbridged requests reach the waterfall');
+  assert.deepEqual(calls, [['start', '/auth/feishu/start'], ['callback', '/auth/feishu/callback?state=x&code=y']]);
+});
+
+test('a fresh cross-site login completes through the bridge; route admission never runs', async t => {
+  const listeners = [];
+  const f = fixture({}, {}, undefined, [], ctx => { ctx.on = (name, listener) => { listeners.push(listener); return () => { const at = listeners.indexOf(listener); if (at !== -1) listeners.splice(at, 1); }; }; });
+  t.after(() => f.close());
+  const bridge = listeners.find(listener => listener.name === 'feishuOAuthBridge');
+  assert.equal(typeof bridge, 'function');
+  const via = async (url, headers = {}) => {
+    const res = { status: undefined, headers: {}, body: '', writeHead(status, h = {}) { this.status = status; this.headers = h; }, end(body = '') { this.body = body; } };
+    await bridge({ method: 'GET', url, headers: { host: 'dsh.example', ...headers } }, res, async () => { throw Error('route admission must not run for bridged paths'); });
+    return res;
+  };
+  const began = await via('/auth/feishu/start');
+  assert.equal(began.status, 303);
+  const state = new URL(began.headers.location).searchParams.get('state');
+  const cookie = began.headers['set-cookie'].split(';')[0];
+  assert.match(began.headers['set-cookie'], /HttpOnly; SameSite=Lax/);
+  // Exactly the headers the webserver fence refuses: the Feishu redirect navigation.
+  const done = await via(`/auth/feishu/callback?state=${state}&code=code`, { cookie, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' });
+  assert.equal(done.status, 200);
+  assert.match(String(done.headers['set-cookie']), /-session=/);
+  assert.ok(f.routes.has('/auth/feishu/callback'), 'the exact route stays registered as the non-fence fallback');
 });
 
 test('legacy hosts (no registry, no gateway) get the root wall automatically; rootPage: false opts out', async () => {
@@ -105,14 +151,14 @@ test('legacy hosts (no registry, no gateway) get the root wall automatically; ro
 });
 
 test('through mountSettings, provider hosts join the registry and leave "/" to the gateway', async () => {
-  const providers = [], routes = new Map(), listeners = new Map(), disposers = [];
+  const providers = [], routes = new Map(), listeners = [], disposers = [];
   const registry = { register(provider) { providers.push(provider); } };
   const connection = { isTrustedRequest: () => true, createPeer: () => ({ peer: true }), browserPeer: {} };
   const ctx = {
     connection,
     webServer: { protocol: 'https:', register(route) { if (routes.has(route.path)) throw Error('duplicate'); routes.set(route.path, route); return () => routes.delete(route.path); } },
     reflect: { get(name) { return name === 'connection.authentication' ? registry : name === 'connection' ? connection : undefined; } },
-    on(name, listener) { if (name === 'loader/volatile-update') return () => {}; listeners.set(name, listener); return () => listeners.delete(name); },
+    on(name, listener) { if (name === 'loader/volatile-update') return () => {}; listeners.push(listener); return () => { const at = listeners.indexOf(listener); if (at !== -1) listeners.splice(at, 1); }; },
     effect(setup) { disposers.push(setup()); },
     logger: { warn() { throw Error('activation must not fail'); } },
   };
@@ -120,7 +166,7 @@ test('through mountSettings, provider hosts join the registry and leave "/" to t
   assert.equal(providers.length, 1);
   assert.equal(routes.has('/'), false);
   assert.ok(routes.has('/auth/feishu/login'));
-  assert.equal(typeof listeners.get('webserver/request'), 'function');
+  assert.equal(listeners.filter(listener => listener.name === 'feishuRootEntry' || listener.name === 'feishuOAuthBridge').length, 2);
   for (const dispose of disposers.reverse()) await dispose?.();
 });
 

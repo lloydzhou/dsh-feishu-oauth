@@ -149,3 +149,32 @@ export function createRootEntry() {
     }
   };
 }
+
+/**
+ * `webserver/request` waterfall listener that serves the OAuth exchange routes
+ * before route admission. The webserver Host fence refuses every request the
+ * browser marks `sec-fetch-site: cross-site`, and the Feishu authorize server
+ * returns the browser to the callback as exactly such a cross-site top-level
+ * navigation: a fresh login always died with a plain 403 "forbidden" before any
+ * anonymous route handler ran. The official token recovery bridges past the
+ * same fence with its `/?token=` request middleware; this bridge does the same
+ * for the exchange paths. The handlers keep their own Host-trust and Origin
+ * fences, and the exact routes stay registered as the fallback for hosts
+ * without the request event.
+ * @param handlers - exact pathname to `(req, res) => Promise` for the bridged paths.
+ * @returns the waterfall listener; bridged requests never call `next`.
+ */
+export function createOAuthBridge(handlers) {
+  return async function feishuOAuthBridge(req, res, next) {
+    if (req.method === 'GET') {
+      let pathname;
+      try { pathname = new URL(req.url ?? '/', 'http://dsh.invalid').pathname; } catch { pathname = undefined; }
+      const handle = pathname === undefined ? undefined : handlers.get(pathname);
+      if (handle !== undefined) {
+        await handle(req, res);
+        return;
+      }
+    }
+    await next();
+  };
+}
