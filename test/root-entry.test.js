@@ -110,7 +110,10 @@ test('the oauth bridge serves start and callback before admission; everything el
   const callback = response();
   await bridge({ method: 'GET', url: '/auth/feishu/callback?state=x&code=y', headers: {} }, callback, next);
   assert.equal(callback.status, 200);
-  for (const [method, url] of [['GET', '/auth/feishu/login'], ['GET', '/'], ['GET', '/auth/feishu/startx'], ['POST', '/auth/feishu/callback']]) {
+  for (const [method, url] of [['GET', '/auth/feishu/login'], ['GET', '/'], ['GET', '/auth/feishu/startx'], ['POST', '/auth/feishu/callback'],
+    // The native login methods own every non-Feishu path: token recovery and the QR
+    // exchange must still reach the waterfall and their handlers untouched.
+    ['GET', '/?token=PRIVATE_LAUNCH_TOKEN'], ['GET', '/?login=qr'], ['POST', '/?login=qr'], ['GET', '/pairing/client.js'], ['POST', '/pairing/start']]) {
     await bridge({ method, url, headers: {} }, response(), next);
   }
   assert.equal(dispatched, true, 'unbridged requests reach the waterfall');
