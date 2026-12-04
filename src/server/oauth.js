@@ -1,6 +1,6 @@
 import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { oauthLocale, loginCsp } from './oauth-locale.js';
-import { createRootEntry } from './root-entry.js';
+import { createRootEntry, createOAuthBridge } from './root-entry.js';
 
 const LOGIN = '/auth/feishu/login';
 const START = '/auth/feishu/start';
@@ -258,6 +258,13 @@ export function mount(ctx, config, { fetchImpl = globalThis.fetch, now = Date.no
     states.clear();
     await Promise.allSettled([...operations]);
   }, 'feishu-oauth: pending logins');
+  // Shared dispatch for the exchange routes and the admission bridge below:
+  // tracks in-flight handlers so disposal can abort them.
+  const run = (path, req, res) => {
+    const operation = handle(path, req, res).catch(() => { if (!res.headersSent) reply(res, 400, oauthLocale(req.headers['accept-language']).invalidRequest); });
+    operations.add(operation);
+    return operation.finally(() => operations.delete(operation));
+  };
   if (providerMode) {
     // Join the host authentication registry: same admission path as the
     // official token / remote providers; first provider returning a peer wins.
@@ -291,6 +298,19 @@ export function mount(ctx, config, { fetchImpl = globalThis.fetch, now = Date.no
     // official sign-in page gains a Feishu card, and a bare 401 on "/" becomes
     // the Feishu login page. Registration order never matters.
     if (typeof ctx.on === 'function') ctx.effect(() => ctx.on('webserver/request', createRootEntry()), 'feishu-oauth: root entry');
+    // The Feishu authorize server returns the browser to the callback as a
+    // cross-site top-level navigation, and the webserver Host fence refuses
+    // every `sec-fetch-site: cross-site` request before anonymous route
+    // handlers run, so a fresh login always died with a plain 403 "forbidden"
+    // on hosts with the request fence (dsh 0.2.3-alpha.2). Bridge the exchange
+    // past route admission, exactly like the official `/?token=` recovery
+    // middleware; the handlers keep their own Host-trust and Origin fences,
+    // and the exact routes below remain as the fallback for hosts without the
+    // request event.
+    if (typeof ctx.on === 'function') ctx.effect(() => ctx.on('webserver/request', createOAuthBridge(new Map([
+      [START, (req, res) => run(START, req, res)],
+      [CALLBACK, (req, res) => run(CALLBACK, req, res)],
+    ]))), 'feishu-oauth: oauth bridge');
   }
   // Root wall: automatic on legacy hosts (no authentication registry, hence no
   // remote-connection gateway); explicit opt-in/opt-out via rootPage.
@@ -299,11 +319,7 @@ export function mount(ctx, config, { fetchImpl = globalThis.fetch, now = Date.no
   for (const path of routePaths) {
     const register = () => ctx.webServer.register({
       kind: 'exact', path, auth: 'anonymous',
-      handler(req, res) {
-        const operation = handle(path, req, res).catch(() => { if (!res.headersSent) reply(res, 400, oauthLocale(req.headers['accept-language']).invalidRequest); });
-        operations.add(operation);
-        return operation.finally(() => operations.delete(operation));
-      },
+      handler(req, res) { return run(path, req, res); },
     });
     try {
       ctx.effect(register, `feishu-oauth: ${path}`);
